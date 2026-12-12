@@ -13,7 +13,7 @@ The following inputs are available:
       Other scripts: Combatical, VolnRestore2, Merchantical, isharpie, scriv
       game: gs
       tags: utility, economy, bard, loresong, loresing, html, csv, output, export
-      version: 1.2.6
+      version: 1.3.0
       required: Lich > 5.0
 
 			\\Version\\
@@ -36,10 +36,10 @@ The following inputs are available:
       1.2.6 09/03/2026 - Fixed custom verses being sung with the item noun doubled and
                           low-mana attempts spamming instead of waiting to recover. Fixed
                           "song faltered" giving up on an item instead of trying the other verse.
+      1.3.0 12/12/2026 - Setup window moved from GTK to Lich WebUI; bad roundtime skew or
+                          value threshold entries now show an error in the window instead of saving.
 
 =end
-
-require 'gtk3' rescue nil
 
 module Loresang
   class Runner
@@ -817,354 +817,196 @@ module Loresang
     migrated_count
   end
 
-  # Setup window as a class method since it doesn't need Runner state
+  ITEM_TYPE_TAGS = {
+    tag_clothing: 'Clothing', tag_weapons: 'Weapons', tag_armor: 'Armor',
+    tag_jewelry: 'Jewelry', tag_containers: 'Containers', tag_magic: 'Magic'
+  }.freeze
+
+  VERSE_TOOLTIP =
+    "Sent as: loresing <noun> <this text>. The noun is already the target, so it's\n" \
+    "already the first word sung -- only use \#{item.noun} if you want to reference\n" \
+    "it again later in the verse (it will NOT be doubled if you do).\n\n" \
+    "Per the GS wiki's loresinging guide: use 4 lines (separate with ;), all rhyming,\n" \
+    "and avoid loresinging-related keywords (lore, loresing, verse, sing, recall...).\n" \
+    "Short/2-line verses are much weaker and may never fully unlock some items."
+
+  def self.webui_available?
+    defined?(Lich::WebUI::SettingsForm) && Lich::WebUI.presentation_enabled?
+  end
+
+  # Current settings, shaped for the form's controls (booleans, strings, numbers).
+  def self.setup_values
+    UserVars.loresang ||= {}
+    migrate_old_settings
+    s = UserVars.loresang
+    values = {
+      use_guildspeak: !!s[:use_guildspeak],
+      html_report_enabled: !!s[:html_report_enabled],
+      low_mana_enabled: !!s[:low_mana_enabled],
+      low_mana_pct: (s[:low_mana_pct] || 15).to_i.clamp(1, 100),
+      low_mana_text: s[:low_mana_text].to_s,
+      value_alert_enabled: !!s[:value_alert_enabled],
+      value_threshold: s[:value_threshold].to_s,
+      announce_successes: !!s[:announce_successes] && !!s[:value_alert_enabled],
+      rt_skew_enabled: !!s[:rt_skew_enabled],
+      rt_skew: s[:rt_skew].to_s,
+      max_cycles: (s[:max_cycles] || 10).to_i.clamp(1, 999),
+      sing_container: s[:sing_container].to_s,
+      sung_container: s[:sung_container].to_s,
+      verse1: s[:verse1].to_s,
+      verse2: s[:verse2].to_s
+    }
+    ITEM_TYPE_TAGS.each_key { |key| values[key] = !!s[key] }
+    values
+  end
+
+  def self.setup_fields
+    fields = [
+      { key: :use_guildspeak, type: :checkbox, label: 'Use guildspeak to loresing?',
+        tooltip: 'Uses speak bard for singing, speak common after each item/finish. Applies to both hand and container modes.' },
+      { key: :html_report_enabled, type: :checkbox, label: 'Maintain HTML report after each session?',
+        tooltip: 'Writes loresang_report.html in the EduBarbarian folder after each run. Open in any browser: click items to expand recall text, check the box to pin to Saved Items (persists across sessions via browser localStorage).' },
+      { key: :low_mana_enabled, type: :checkbox, label: 'Say something when mana drops below %:' },
+      { key: :low_mana_pct, type: :number_input, min: 1, max: 100, step: 1, stepper_buttons: true,
+        tooltip: 'Mana percentage threshold (e.g., 15 for 15%)' },
+      { key: :low_mana_text, type: :text_input, placeholder: 'What to say',
+        tooltip: 'What to say when mana drops below threshold. Script will speak common, say this, then speak bard.' },
+      { key: :value_alert_enabled, type: :checkbox, label: 'Alert for value threshold?' },
+      { key: :value_threshold, type: :text_input, placeholder: 'silvers',
+        tooltip: 'If Loresong indicates item is worth more than this silver value, send an alert. Applies to both hand and container modes.' },
+      { key: :announce_successes, type: :checkbox, label: 'Announce valuable items to room?',
+        tooltip: 'If checked (and value alert is enabled), verbally announce to the room each time a high-value item is found, plus a final summary.' },
+      { key: :rt_skew_enabled, type: :checkbox, label: 'Roundtime skew' },
+      { key: :rt_skew, type: :text_input, max_length: 6, placeholder: '0',
+        tooltip: 'Use -xx.x to shave seconds, +xx.x to add (.5 increments).' },
+      { key: :max_cycles, type: :number_input, label: 'Max cycles before abort:', min: 1, max: 999, step: 1,
+        stepper_buttons: true, tooltip: 'How many attempts per item before giving up?' },
+      { key: :sing_container, type: :text_input, label: 'Sing Container',
+        tooltip: 'Enter your WORN container with items to sing to here.' },
+      { key: :sung_container, type: :text_input, label: 'Sung Container',
+        tooltip: 'Enter your worn container to place unlocked Lore Song items in' },
+      { key: :verse1, type: :textarea, rows: 3, label: 'Custom first verse (blank = default; 4 rhyming lines recommended):',
+        tooltip: VERSE_TOOLTIP },
+      { key: :verse2, type: :textarea, rows: 3, label: 'Custom second verse (blank = default; 4 rhyming lines recommended):',
+        tooltip: "Use \#{item.noun} for the item noun." }
+    ]
+    ITEM_TYPE_TAGS.each { |key, label| fields << { key: key, type: :checkbox, label: label } }
+    fields
+  end
+
+  # Runs on the WebUI dispatcher. ArgumentError keeps the form open and shows the message.
+  def self.normalize_setup(draft)
+    blank_to_nil = ->(v) { (t = v.to_s.strip).empty? ? nil : t }
+    result = {}
+    %i[use_guildspeak html_report_enabled low_mana_enabled value_alert_enabled rt_skew_enabled].each do |key|
+      result[key] = !!draft[key]
+    end
+    ITEM_TYPE_TAGS.each_key { |key| result[key] = !!draft[key] }
+    result[:announce_successes] = !!draft[:announce_successes] && result[:value_alert_enabled]
+
+    result[:low_mana_pct] = draft[:low_mana_pct].to_i.clamp(1, 100)
+    result[:low_mana_text] = blank_to_nil.call(draft[:low_mana_text])
+    result[:max_cycles] = draft[:max_cycles].to_i
+    raise ArgumentError, 'Max cycles must be at least 1.' if result[:max_cycles] < 1
+
+    threshold = draft[:value_threshold].to_s.strip
+    if result[:value_alert_enabled] && threshold !~ /\A\d[\d,]*\z/
+      raise ArgumentError, 'Value threshold must be a silver amount, e.g. 50000 or 50,000.'
+    end
+    result[:value_threshold] = blank_to_nil.call(threshold)
+
+    skew = draft[:rt_skew].to_s.strip
+    if result[:rt_skew_enabled]
+      raise ArgumentError, 'Roundtime skew must look like -1.5 or +2 (.5 steps).' unless skew =~ /\A[+-]?\d+(\.[05])?\z/
+      raise ArgumentError, 'Roundtime skew must be between -60 and +60 seconds.' if skew.to_f.abs > 60
+    end
+    result[:rt_skew] = skew
+
+    %i[sing_container sung_container verse1 verse2].each { |key| result[key] = blank_to_nil.call(draft[key]) }
+    result
+  end
+
+  # Opens the setup window and blocks the script thread until Save, Cancel or close.
   def self.show_setup_window
-    return unless defined?(Gtk) && Gtk.respond_to?(:queue)
+    values = setup_values
+    form = nil
 
-    Thread.new do
-      Gtk.queue do
-        # Initialize settings hash if it doesn't exist
-        UserVars.loresang ||= {}
-        Loresang.migrate_old_settings
-        settings = UserVars.loresang
-        
-        window = Gtk::Window.new
-        window.title = "Loresang Setup"
-        window.set_default_size(800, 680)
-        window.set_window_position(:center)
+    layout = lambda do |ui, field, save|
+      announce = nil
+      ui.text(key: 'title', content: 'Loresang Configuration', emphasis: :strong)
+      ui.text(key: 'subtitle', content: 'Settings for container mode mostly; some apply to hand mode too.', emphasis: :subtle)
 
-        vbox = Gtk::Box.new(:vertical, 10)
-        window.add(vbox)
+      ui.group(key: 'general', label: 'General') do
+        field.call(self, :use_guildspeak)
+        field.call(self, :html_report_enabled)
+      end
 
-        header = Gtk::Label.new
-        header.markup = "<b>Loresang Configuration</b>\nSettings for container mode mostly; some apply to hand mode too."
-        vbox.pack_start(header, :expand => false, :fill => false, :padding => 10)
+      ui.group(key: 'alerts', label: 'Alerts') do
+        stack(key: 'low-mana-row', orientation: :horizontal) do
+          field.call(self, :low_mana_enabled)
+          field.call(self, :low_mana_pct, width: 110)
+          field.call(self, :low_mana_text)
+        end
+        stack(key: 'value-row', orientation: :horizontal) do
+          field.call(self, :value_alert_enabled, on: { change: proc do |ev|
+            enabled = ev.payload[:value]
+            form.page.set(announce.cid, :disabled, !enabled)
+            form.page.set(announce.cid, :checked, false, viewer: ev.viewer_id) unless enabled
+          end })
+          field.call(self, :value_threshold, width: 140)
+        end
+        announce = field.call(self, :announce_successes, disabled: !values[:value_alert_enabled], margin: { left: 24 })
+      end
 
-        grid = Gtk::Grid.new
-        grid.row_spacing = 12
-        grid.column_spacing = 10
-        grid.margin = 15
-        vbox.pack_start(grid, :expand => true, :fill => true)
+      ui.group(key: 'timing', label: 'Timing') do
+        stack(key: 'skew-row', orientation: :horizontal) do
+          field.call(self, :rt_skew_enabled)
+          field.call(self, :rt_skew, width: 90)
+        end
+        field.call(self, :max_cycles, width: 110)
+      end
 
-        row = 0
+      ui.group(key: 'containers', label: 'Containers') do
+        field.call(self, :sing_container)
+        field.call(self, :sung_container)
+      end
 
-        guildspeak_check = Gtk::CheckButton.new("Use guildspeak to loresing?")
-        guildspeak_check.active = (settings[:use_guildspeak] || false)
-        guildspeak_check.set_tooltip_text("Uses speak bard for singing, speak common after each item/finish. Applies to both hand and container modes.")
-        grid.attach(guildspeak_check, 0, row, 5, 1)
-        row += 1
+      ui.group(key: 'verses', label: 'Verses') do
+        field.call(self, :verse1)
+        field.call(self, :verse2)
+        stack(key: 'noun-row', orientation: :horizontal) do
+          text(key: 'noun-hint', content: 'Copy Me ==>')
+          text_input(key: 'noun-placeholder', value: "\#{item.noun}", read_only: true, width: 140)
+        end
+      end
 
-        html_report_check = Gtk::CheckButton.new("Maintain HTML report after each session?")
-        html_report_check.active = (settings[:html_report_enabled] || false)
-        html_report_check.set_tooltip_text("Writes loresang_report.html in the Lich data directory after each run. Open in any browser — click items to expand recall text, check the box to pin to Saved Items (persists across sessions via browser localStorage).")
-        grid.attach(html_report_check, 0, row, 5, 1)
-        row += 1
-
-        low_mana_check = Gtk::CheckButton.new("Say something when mana drops below %:")
-        low_mana_check.active = (settings[:low_mana_enabled] || false)
-        grid.attach(low_mana_check, 0, row, 1, 1)
-
-        low_mana_pct_entry = Gtk::Entry.new
-        low_mana_pct_entry.text = (settings[:low_mana_pct] || "15").to_s
-        low_mana_pct_entry.max_length = 3
-        low_mana_pct_entry.width_chars = 2
-        low_mana_pct_entry.xalign = 0.0
-        low_mana_pct_entry.set_alignment(0.0)
-        low_mana_pct_entry.halign = :start
-        low_mana_pct_entry.set_tooltip_text("Mana percentage threshold (e.g., 15 for 15%)")
-        grid.attach(low_mana_pct_entry, 1, row, 1, 1)
-
-        low_mana_entry = Gtk::Entry.new
-        low_mana_entry.text = settings[:low_mana_text] || ""
-        low_mana_entry.hexpand = true
-        low_mana_entry.halign = :fill
-        low_mana_entry.margin_start = 40
-        low_mana_entry.set_tooltip_text("What to say when mana drops below threshold. Script will speak common, say this, then speak bard.")
-        grid.attach(low_mana_entry, 1, row, 4, 1)
-        row += 1
-
-        value_alert_check = Gtk::CheckButton.new("Alert for value threshold?")
-        value_alert_check.active = (settings[:value_alert_enabled] || false)
-        grid.attach(value_alert_check, 0, row, 1, 1)
-
-        value_alert_entry = Gtk::Entry.new
-        value_alert_entry.text = settings[:value_threshold] || ""
-        value_alert_entry.width_request = 100
-        value_alert_entry.hexpand = false
-        value_alert_entry.set_tooltip_text("If Loresong indicates item is worth more than this silver value, send an alert. Applies to both hand and container modes.")
-        grid.attach(value_alert_entry, 1, row, 1, 1)
-        row += 1
-
-        announce_box = Gtk::Box.new(:horizontal, 5)
-        elbow_label = Gtk::Label.new
-        elbow_label.markup = "<tt>   └─ </tt>"
-        announce_box.pack_start(elbow_label, :expand => false, :fill => false)
-
-        announce_check = Gtk::CheckButton.new("Announce valuable items to room?")
-        announce_check.active = (settings[:announce_successes] || false)
-        announce_check.set_tooltip_text("If checked (and value alert is enabled), verbally announce to the room each time a high-value item is found, plus a final summary.")
-        announce_check.sensitive = value_alert_check.active?
-        announce_box.pack_start(announce_check, :expand => true, :fill => true)
-
-        grid.attach(announce_box, 0, row, 5, 1)
-        row += 1
-
-        value_alert_check.signal_connect('toggled') do
-          announce_check.sensitive = value_alert_check.active?
-          if !value_alert_check.active?
-            announce_check.active = false
+      ui.group(key: 'types', label: 'Item Types to Sing') do
+        grid(key: 'types-grid', cols: 3, cells: ITEM_TYPE_TAGS.size) do
+          ITEM_TYPE_TAGS.each_key.with_index do |key, i|
+            field.call(self, key, placement: { column: (i % 3) + 1, row: (i / 3) + 1 })
           end
         end
+      end
 
-        # Roundtime skew - moved here, below alert/announce
-        rt_skew_check = Gtk::CheckButton.new("Roundtime skew")
-        rt_skew_check.active = (settings[:rt_skew_enabled] || false)
-        grid.attach(rt_skew_check, 0, row, 1, 1)
-
-        rt_skew_entry = Gtk::Entry.new
-        rt_skew_entry.text = settings[:rt_skew] || ""
-        rt_skew_entry.max_length = 6
-        rt_skew_entry.width_chars = 5
-        rt_skew_entry.xalign = 0.0
-        rt_skew_entry.set_alignment(0.0)
-        rt_skew_entry.halign = :start
-        rt_skew_entry.set_tooltip_text("Use -xx.x to shave seconds, +xx.x to add (.5 increments).")
-        grid.attach(rt_skew_entry, 1, row, 1, 1)
-        row += 1
-
-        # Max cycles - now below roundtime skew
-        max_label = Gtk::Label.new("Max cycles before abort:")
-        max_label.halign = :start
-        grid.attach(max_label, 0, row, 1, 1)
-
-        max_entry = Gtk::Entry.new
-        max_entry.text = (settings[:max_cycles] || 10).to_s
-        max_entry.max_length = 3
-        max_entry.width_chars = 5
-        max_entry.xalign = 0.0
-        max_entry.set_alignment(0.0)
-        max_entry.halign = :start
-        max_entry.set_tooltip_text("How many attempts per item before giving up?")
-        grid.attach(max_entry, 1, row, 1, 1)
-        row += 1
-
-        sing_label = Gtk::Label.new("Sing Container=")
-        sing_label.halign = :start
-        grid.attach(sing_label, 0, row, 1, 1)
-        sing_entry = Gtk::Entry.new
-        sing_entry.text = settings[:sing_container] || ""
-        sing_entry.hexpand = true
-        sing_entry.set_tooltip_text("Enter your WORN container with items to sing to here.")
-        grid.attach(sing_entry, 1, row, 4, 1)
-        row += 1
-
-        sung_label = Gtk::Label.new("Sung Container=")
-        sung_label.halign = :start
-        grid.attach(sung_label, 0, row, 1, 1)
-        sung_entry = Gtk::Entry.new
-        sung_entry.text = settings[:sung_container] || ""
-        sung_entry.hexpand = true
-        sung_entry.set_tooltip_text("Enter your worn container to place unlocked Lore Song items in")
-        grid.attach(sung_entry, 1, row, 4, 1)
-        row += 1
-
-        v1_label = Gtk::Label.new("Custom first verse (blank = default; 4 rhyming lines recommended):")
-        v1_label.halign = :start
-        grid.attach(v1_label, 0, row, 1, 1)
-
-        v1_buffer = Gtk::TextBuffer.new
-        v1_buffer.text = settings[:verse1] || ""
-        v1_view = Gtk::TextView.new(v1_buffer)
-        v1_view.wrap_mode = :word
-        v1_view.set_tooltip_text(
-          "Sent as: loresing <noun> <this text>. The noun is already the target, so it's\n" \
-          "already the first word sung -- only use \#{item.noun} if you want to reference\n" \
-          "it again later in the verse (it will NOT be doubled if you do).\n\n" \
-          "Per the GS wiki's loresinging guide: use 4 lines (separate with ;), all rhyming,\n" \
-          "and avoid loresinging-related keywords (lore, loresing, verse, sing, recall...).\n" \
-          "Short/2-line verses are much weaker and may never fully unlock some items."
-        )
-
-        v1_frame = Gtk::Frame.new
-        v1_frame.shadow_type = :in
-        v1_frame.add(v1_view)
-
-        v1_sw = Gtk::ScrolledWindow.new(nil, nil)
-        v1_sw.hexpand = true
-        v1_sw.add(v1_frame)
-        v1_sw.height_request = 30
-        grid.attach(v1_sw, 1, row, 3, 1)
-
-        placeholder1 = Gtk::Entry.new
-        placeholder1.text = "\#{item.noun}"
-        placeholder1.editable = false
-        placeholder1.width_request = 100
-        placeholder_box1 = Gtk::Box.new(:horizontal, 5)
-        placeholder_box1.pack_start(Gtk::Label.new("Copy Me"), :expand => false)
-        placeholder_box1.pack_start(Gtk::Label.new(" ==>"), :expand => false)
-        placeholder_box1.pack_start(placeholder1, :expand => false)
-        placeholder_box1.halign = :end
-        grid.attach(placeholder_box1, 4, row, 1, 1)
-        row += 1
-
-        v2_label = Gtk::Label.new("Custom second verse (blank = default; 4 rhyming lines recommended):")
-        v2_label.halign = :start
-        grid.attach(v2_label, 0, row, 1, 1)
-
-        v2_buffer = Gtk::TextBuffer.new
-        v2_buffer.text = settings[:verse2] || ""
-        v2_view = Gtk::TextView.new(v2_buffer)
-        v2_view.wrap_mode = :word
-        v2_view.set_tooltip_text("Use \#{item.noun} for the item noun.")
-
-        v2_frame = Gtk::Frame.new
-        v2_frame.shadow_type = :in
-        v2_frame.add(v2_view)
-
-        v2_sw = Gtk::ScrolledWindow.new(nil, nil)
-        v2_sw.hexpand = true
-        v2_sw.add(v2_frame)
-        v2_sw.height_request = 30
-        grid.attach(v2_sw, 1, row, 3, 1)
-
-        placeholder2 = Gtk::Entry.new
-        placeholder2.text = "\#{item.noun}"
-        placeholder2.editable = false
-        placeholder2.width_request = 100
-        placeholder_box2 = Gtk::Box.new(:horizontal, 5)
-        placeholder_box2.pack_start(Gtk::Label.new("Copy Me"), :expand => false)
-        placeholder_box2.pack_start(Gtk::Label.new(" ==>"), :expand => false)
-        placeholder_box2.pack_start(placeholder2, :expand => false)
-        placeholder_box2.halign = :end
-        grid.attach(placeholder_box2, 4, row, 1, 1)
-        row += 1
-
-        types_header = Gtk::Label.new
-        types_header.markup = "<b>Item Types to Sing:</b>"
-        types_header.halign = :start
-        types_header.margin_start = 130
-        grid.attach(types_header, 0, row, 3, 1)
-        row += 1
-
-        types_subgrid = Gtk::Grid.new
-        types_subgrid.column_homogeneous = false
-        types_subgrid.row_spacing = 8
-        types_subgrid.column_spacing = 10
-
-        clothing_check = Gtk::CheckButton.new("Clothing")
-        clothing_check.active = (settings[:tag_clothing] || false)
-        clothing_check.width_request = 120
-        types_subgrid.attach(clothing_check, 0, 0, 1, 1)
-
-        weapons_check = Gtk::CheckButton.new("Weapons")
-        weapons_check.active = (settings[:tag_weapons] || false)
-        weapons_check.width_request = 120
-        types_subgrid.attach(weapons_check, 1, 0, 1, 1)
-
-        armor_check = Gtk::CheckButton.new("Armor")
-        armor_check.active = (settings[:tag_armor] || false)
-        armor_check.width_request = 120
-        types_subgrid.attach(armor_check, 2, 0, 1, 1)
-
-        jewelry_check = Gtk::CheckButton.new("Jewelry")
-        jewelry_check.active = (settings[:tag_jewelry] || false)
-        jewelry_check.width_request = 120
-        types_subgrid.attach(jewelry_check, 0, 1, 1, 1)
-
-        containers_check = Gtk::CheckButton.new("Containers")
-        containers_check.active = (settings[:tag_containers] || false)
-        containers_check.width_request = 120
-        types_subgrid.attach(containers_check, 1, 1, 1, 1)
-
-        magic_check = Gtk::CheckButton.new("Magic")
-        magic_check.active = (settings[:tag_magic] || false)
-        magic_check.width_request = 120
-        types_subgrid.attach(magic_check, 2, 1, 1, 1)
-
-        grid.attach(types_subgrid, 0, row, 5, 1)
-        row += 1
-
-        btn_box = Gtk::ButtonBox.new(:horizontal)
-        btn_box.layout = :end
-        btn_box.spacing = 10
-        vbox.pack_end(btn_box, :expand => false, :fill => false, :padding => 10)
-
-        save_btn = Gtk::Button.new(label: "Save & Close")
-        save_btn.signal_connect('clicked') do
-          settings = UserVars.loresang
-          settings[:sing_container] = sing_entry.text.strip.empty? ? nil : sing_entry.text.strip
-          settings[:sung_container] = sung_entry.text.strip.empty? ? nil : sung_entry.text.strip
-          settings[:use_guildspeak] = guildspeak_check.active?
-          settings[:html_report_enabled] = html_report_check.active?
-          settings[:announce_successes] = announce_check.active? && value_alert_check.active?
-
-          if max_entry.text =~ /^\d+$/
-            settings[:max_cycles] = max_entry.text.to_i
-          end
-
-          verse1_text = v1_buffer.text.strip
-          settings[:verse1] = verse1_text.empty? ? nil : verse1_text
-
-          verse2_text = v2_buffer.text.strip
-          settings[:verse2] = verse2_text.empty? ? nil : verse2_text
-
-          settings[:low_mana_enabled] = low_mana_check.active?
-          settings[:low_mana_text] = low_mana_entry.text.strip.empty? ? nil : low_mana_entry.text.strip
-          
-          pct_text = low_mana_pct_entry.text.strip
-          if pct_text =~ /^\d+$/
-            pct_val = pct_text.to_i
-            if pct_val > 100
-              settings[:low_mana_pct] = 100
-              Lich::Messaging.msg("yellow", "[Loresang] Mana percentage clamped to 100%.")
-            elsif pct_val < 1
-              settings[:low_mana_pct] = 1
-              Lich::Messaging.msg("yellow", "[Loresang] Mana percentage must be at least 1%.")
-            else
-              settings[:low_mana_pct] = pct_val
-            end
-          else
-            settings[:low_mana_pct] = 15
-          end
-
-          skew_text = rt_skew_entry.text.strip
-          settings[:rt_skew] = skew_text
-
-          settings[:rt_skew_enabled] = rt_skew_check.active?
-          if rt_skew_check.active? && skew_text =~ /^-?\d+(\.[05])?$/
-            skew_val = skew_text.to_f
-            if skew_val.abs > 60
-              Lich::Messaging.msg("yellow", "[Loresang] Roundtime skew clamped to +/-60 seconds.")
-              settings[:rt_skew] = skew_val.positive? ? "60" : "-60"
-            end
-          elsif rt_skew_check.active?
-            Lich::Messaging.msg("yellow", "[Loresang] Invalid roundtime skew format. Disabled.")
-            settings[:rt_skew_enabled] = false
-          end
-
-          settings[:tag_clothing]   = clothing_check.active?
-          settings[:tag_weapons]    = weapons_check.active?
-          settings[:tag_armor]      = armor_check.active?
-          settings[:tag_jewelry]    = jewelry_check.active?
-          settings[:tag_containers] = containers_check.active?
-          settings[:tag_magic]      = magic_check.active?
-
-          settings[:value_alert_enabled] = value_alert_check.active?
-          value_threshold_text = value_alert_entry.text.strip
-          settings[:value_threshold] = value_threshold_text.empty? ? nil : value_threshold_text
-
-          Lich::Messaging.msg("yellow", "[Loresang] Settings saved.")
-          window.destroy
-        end
-        btn_box.add(save_btn)
-
-        cancel_btn = Gtk::Button.new(label: "Cancel")
-        cancel_btn.signal_connect('clicked') { window.destroy }
-        btn_box.add(cancel_btn)
-
-        window.show_all
+      ui.stack(key: 'actions', orientation: :horizontal, align: :end) do
+        save.call(self, variant: :primary)
+        button(key: 'cancel', label: 'Cancel', on: { activate: proc { form.close } })
       end
     end
+
+    form = Lich::WebUI::SettingsForm.new(
+      owner: Script.current, id: 'loresang-setup', title: 'Loresang Setup',
+      values: values, fields: setup_fields, layout: layout,
+      normalize: proc { |draft| Loresang.normalize_setup(draft) },
+      props: { size: [760, 820] }
+    )
+    result = form.show.wait
+    return Lich::Messaging.msg('yellow', '[Loresang] Setup closed without saving.') if result.nil?
+
+    settings = UserVars.loresang || {}
+    settings.merge!(result)
+    UserVars.loresang = settings
+    Lich::Messaging.msg('yellow', '[Loresang] Settings saved.')
   end
 end
 
@@ -1172,10 +1014,10 @@ end
 arg = script.vars[1].to_s.downcase.strip rescue ''
 
 if arg == 'setup'
-  if defined?(Gtk) && Gtk.respond_to?(:queue)
+  if Loresang.webui_available?
     Loresang.show_setup_window
   else
-    Lich::Messaging.msg("yellow", "*** GTK3 not loaded - cannot open GUI. Use ;setvariable for manual edits. ***")
+    Lich::Messaging.msg("yellow", "*** Lich WebUI not enabled (this Lich release doesn't turn it on yet, or --no-gui) - cannot open setup window. Use ;setvariable for manual edits. ***")
   end
   exit
 end
