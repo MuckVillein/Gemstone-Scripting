@@ -460,6 +460,16 @@ It is a simple project (50 difficulty) for an adventurer to modify."></textarea>
               <option value="both">Both crit + damage</option>
             </select>
           </div>
+          <div class="field" id="bothKnownWrap" style="display:none;">
+            <label title="If you already know one side exactly — from an in-game ASSESS, or from text that states it directly and precisely (e.g. &quot;20 full cer&quot;) — enter it here and the other side will be solved by subtraction instead of guessed.">Known CER for one side (optional)</label>
+            <div style="display:flex; gap:8px;">
+              <select id="f_bothKnownSide" style="flex:0 0 auto;">
+                <option value="crit">Critical =</option>
+                <option value="dmg">Damage =</option>
+              </select>
+              <input type="number" id="f_bothKnownValue" placeholder="e.g. 20" style="flex:1;">
+            </div>
+          </div>
           <div class="field full">
             <div class="checkrow"><input type="checkbox" id="f_bane"> Creature Bane present (+100) &mdash; standalone Bane only, no bundled bonus stated</div>
             <div class="checkrow" title="Confirmed via 3 items across 2 creature types: Bane+bonus charged separately overshoots every time; a single +100 closes exactly. Don't check alongside standalone Bane, and don't also enter the bonus in TD/Defender."><input type="checkbox" id="f_gub"> Bundled Bane package (Bane + one bonus, described together) — 100 flat</div>
@@ -1065,7 +1075,8 @@ function renderUnaccountedBanner() {
 const LIVE_FIELDS = ['f_difficulty','f_material','f_woodCategory','f_enchant','f_resist','f_td','f_defender',
   'f_ensorcell','f_sanctify','f_holyFire','f_flares','f_flourish',
   'f_katanaBase','f_bareUndeadBonus','f_bane','f_gub','f_enhancives','f_isWeapon',
-  'f_useEnhFormula','f_rankEnhList','f_useRankLookup','f_padtype','f_unknownScript','f_scriptSearch','f_scriptCustom'];
+  'f_useEnhFormula','f_rankEnhList','f_useRankLookup','f_padtype','f_unknownScript','f_scriptSearch','f_scriptCustom',
+  'f_bothKnownSide','f_bothKnownValue'];
 LIVE_FIELDS.forEach(id => {
   const el = document.getElementById(id);
   if (!el) return;
@@ -1077,6 +1088,13 @@ LIVE_FIELDS.forEach(id => {
     }
   });
 });
+
+function syncBothKnownVisibility() {
+  const wrap = document.getElementById('bothKnownWrap');
+  if (wrap) wrap.style.display = (document.getElementById('f_padtype').value === 'both') ? '' : 'none';
+}
+document.getElementById('f_padtype').addEventListener('change', syncBothKnownVisibility);
+syncBothKnownVisibility();
 
 // Script database: name -> {value, note}. Populates the searchable datalist below and
 // is looked up directly by exact (case-insensitive) name match as the user types.
@@ -1231,6 +1249,9 @@ function compute() {
   const earlyMatch = scriptTypedEarly ? findScriptMatch(scriptTypedEarly) : null;
   const volnAdjust = !!(earlyMatch && earlyMatch.voln);
   const padtype = document.getElementById('f_padtype').value;
+  syncBothKnownVisibility(); // padtype may just have been set programmatically by the parser
+                              // (runAssay) rather than by a user 'change' event, so re-sync here
+                              // every compute() rather than relying on the listener alone.
   const enhStr = document.getElementById('f_enhancives').value.trim();
   const useEnhFormula = document.getElementById('f_useEnhFormula').checked;
 
@@ -1488,6 +1509,10 @@ function renderVerdict(remainder, padtype, caveats, unreliable, unidentifiedScri
   const host = document.getElementById('verdictHost');
   setFieldAttention('f_scriptSearch', !!unidentifiedScript);
   if (unidentifiedScript) document.getElementById('confirmDetails').open = true;
+  // "Both crit + damage" needs the "known CER for one side" field to resolve a usable number —
+  // open Confirm Properties so that field isn't hidden behind a collapsed panel the user has no
+  // reason to think to expand.
+  if (padtype === 'both') document.getElementById('confirmDetails').open = true;
 
   if (isRunestaff && padtype !== 'none') {
     document.getElementById('confirmDetails').open = true;
@@ -1538,17 +1563,57 @@ function renderVerdict(remainder, padtype, caveats, unreliable, unidentifiedScri
   }
 
   if (padtype === 'both') {
-    const perSide = Math.floor(Math.sqrt(remainder / 2));
-    const totalCer = perSide * 2;
-    const word = assessWordFor(perSide);
+    // Both crit and damage padding are present. The remainder = trunc(critCER^2) + trunc(dmgCER^2),
+    // but that's ONE equation with TWO unknowns — it cannot be uniquely split without an in-game
+    // ASSESS of each type individually (or a precisely stated value for one side, which solves the
+    // other by subtraction). An even split (remainder/2 per side) is not a reasonable default: the
+    // two types are rolled independently in-game and are rarely close to equal — do not present a
+    // single derived CER number without ground truth, it would be fabricated precision.
+    const knownSide = document.getElementById('f_bothKnownSide').value;
+    const knownValRaw = document.getElementById('f_bothKnownValue').value.trim();
+    const knownVal = knownValRaw === '' ? null : parseFloat(knownValRaw);
+
+    if (knownVal !== null && !isNaN(knownVal)) {
+      const knownFloor = Math.floor(knownVal);
+      const knownSq = knownFloor * knownFloor;
+      const otherRemainder = remainder - knownSq;
+      const knownTypeName = knownSide === 'dmg' ? 'damage' : 'critical';
+      const otherTypeName = knownSide === 'dmg' ? 'critical' : 'damage';
+      if (otherRemainder < 0) {
+        bodyHtml = `
+          <div class="verdict-top">
+            <div class="verdict-cer" style="color:#d4886f;">Doesn't fit</div>
+            <div class="conf-pill">Check inputs</div>
+          </div>
+          <div class="verdict-word">With ${knownTypeName} CER ${knownFloor} fixed (trunc&sup2; = ${knownSq}), the ${otherTypeName} side would need a negative remainder (${otherRemainder}) out of the total remainder ${remainder}. Something upstream is off &mdash; re-check the stated difficulty, the known-side value, or the other ledger entries.</div>
+        `;
+        host.innerHTML = `<section class="verdict-panel conf-dashed">${bodyHtml}${caveatBlock(caveats)}</section>`;
+        return;
+      }
+      const otherCer = cerFromRemainder(otherRemainder);
+      const otherWord = assessWordFor(otherCer.full);
+      const knownWord = assessWordFor(knownFloor);
+      bodyHtml = `
+        <div class="verdict-top">
+          <div class="verdict-cer">${knownTypeName.charAt(0).toUpperCase()+knownTypeName.slice(1)} CER ${knownFloor} (given) &nbsp;+&nbsp; ${otherTypeName} CER ${otherCer.full}${otherCer.isPerfect ? '' : ` <small>(+${otherCer.progress}% toward ${otherCer.full+1})</small>`}</div>
+          <div class="conf-pill">Solved by subtraction</div>
+        </div>
+        <div class="verdict-word">${knownTypeName.charAt(0).toUpperCase()+knownTypeName.slice(1)} ${nounTerm} is taken as given at CER ${knownFloor} (reads "${knownWord.toLowerCase()}"). Subtracting trunc(${knownFloor}&sup2;)=${knownSq} from the combined remainder (${remainder}) leaves ${otherRemainder} for ${otherTypeName} ${nounTerm} &mdash; CER ${otherCer.full} (reads "${otherWord.toLowerCase()}")${otherCer.isPerfect ? ', an exact perfect square.' : `, ${otherCer.progress}% progressed toward CER ${otherCer.full+1}.`}</div>
+      `;
+      host.innerHTML = `<section class="verdict-panel ${caveats.length ? 'conf-dashed' : 'conf-solid'}">${bodyHtml}${caveatBlock(caveats)}</section>`;
+      return;
+    }
+
+    const evenSplit = Math.floor(Math.sqrt(remainder / 2));
     bodyHtml = `
       <div class="verdict-top">
-        <div class="verdict-cer">CER ${totalCer}</div>
-        <div class="conf-pill">Combined crit + ${nounTerm}</div>
+        <div class="verdict-cer">&asymp;${remainder} <small>(unsplit remainder)</small></div>
+        <div class="conf-pill">Combined crit + ${nounTerm} &mdash; LOW CONFIDENCE</div>
       </div>
-      <div class="verdict-word">Both critical and damage ${nounTerm} are present on this item, each reading <b>"${word.toLowerCase()}"</b> on the assess-language scale &mdash; combined total CER ${totalCer}.</div>
+      <div class="verdict-word">Both critical and damage ${nounTerm} are present on this item. The remainder (${remainder}) is the <b>sum</b> of both types' trunc(CER&sup2;) &mdash; one equation, two unknowns. It cannot be split into separate crit/damage CER values without an in-game ASSESS of each type individually &mdash; or, if you already know one side precisely, enter it in "Known CER for one side" above and the other will be solved by subtraction.</div>
+      <div class="verdict-word" style="margin-top:8px;">If you just want a rough sanity-check order of magnitude: an <i>even</i> split would put each side near CER ${evenSplit} (reading "${assessWordFor(evenSplit).toLowerCase()}") &mdash; but treat this as illustrative only, not a deduction. Real items are commonly lopsided (e.g. one side near-maxed, the other barely padded).</div>
     `;
-    host.innerHTML = `<section class="verdict-panel conf-dashed">${bodyHtml}${caveatBlock(caveats)}</section>`;
+    host.innerHTML = `<section class="verdict-panel conf-unreliable">${bodyHtml}${caveatBlock(['Combined crit+damage remainder cannot be mathematically split into two CER values without additional ground truth (an ASSESS of one or both sides, or an explicit stated value for one side so the other can be solved by subtraction).'].concat(caveats))}</section>`;
     return;
   }
 
